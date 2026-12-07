@@ -115,6 +115,81 @@ module hmac_ctrl_tb
   //----------------------------------------------------------------
   // Device Under Test.
   //----------------------------------------------------------------
+  // Direct kv_read_client unit harness covering:
+  // (a) completion-time length checking (LEN_CHECK_AT_KEY_USE=0, e.g. ECC), where read_done pulses
+  //     length_mismatch on denied or beat-0-aborted reads; and
+  // (b) AES (AES=1, LEN_CHECK_AT_KEY_USE=1), where read_en stays asserted until ~kv_ready (extending
+  //     validated_read_en into beat 0 of KV_RW) and no SW ZEROIZE register exists.
+  logic                                krc_zeroize_tb = 1'b0;
+  kv_defines_pkg::kv_read_ctrl_reg_t   krc_std_ctrl_tb = '0;
+  kv_defines_pkg::kv_read_filter_metrics_t krc_std_metrics_tb = '0;
+  kv_defines_pkg::kv_rd_resp_t         krc_std_resp_tb = '0;
+  kv_defines_pkg::kv_error_code_e      krc_std_err_tb;
+  logic                                krc_std_ready_tb, krc_std_done_tb;
+
+  kv_defines_pkg::kv_read_ctrl_reg_t   krc_aes_ctrl_tb = '0;
+  kv_defines_pkg::kv_read_filter_metrics_t krc_aes_metrics_tb = '0;
+  kv_defines_pkg::kv_rd_resp_t         krc_aes_resp_tb = '0;
+  kv_defines_pkg::kv_error_code_e      krc_aes_err_tb;
+  logic                                krc_aes_ready_tb, krc_aes_done_tb;
+  logic                                krc_aes_chk_sz_tb = 1'b0;
+
+  // Emulate AES_KV_RD_KEY_CTRL.read_en.hwclr = ~kv_key_ready
+  always @(posedge clk_tb or negedge reset_n_tb) begin
+    if (!reset_n_tb)
+      krc_aes_ctrl_tb.read_en <= 1'b0;
+    else if (~krc_aes_ready_tb)
+      krc_aes_ctrl_tb.read_en <= 1'b0;
+  end
+
+  kv_read_client #(
+    .DATA_WIDTH(384),
+    .AES(0),
+    .PAD(0),
+    .LEN_CHECK(1),
+    .LEN_CHECK_AT_KEY_USE(0)
+  ) u_krc_std_tb (
+    .clk(clk_tb),
+    .rst_b(reset_n_tb),
+    .zeroize(krc_zeroize_tb),
+    .read_ctrl_reg(krc_std_ctrl_tb),
+    .read_metrics(krc_std_metrics_tb),
+    .kv_read(),
+    .kv_resp(krc_std_resp_tb),
+    .write_en(),
+    .write_offset(),
+    .write_data(),
+    .error_code(krc_std_err_tb),
+    .kv_ready(krc_std_ready_tb),
+    .read_done(krc_std_done_tb),
+    .check_key_size(1'b0),
+    .expected_key_size(kv_defines_pkg::KV_ENTRY_SIZE_W'(11))
+  );
+
+  kv_read_client #(
+    .DATA_WIDTH(256),
+    .AES(1),
+    .PAD(0),
+    .LEN_CHECK(1),
+    .LEN_CHECK_AT_KEY_USE(1)
+  ) u_krc_aes_tb (
+    .clk(clk_tb),
+    .rst_b(reset_n_tb),
+    .zeroize(krc_zeroize_tb),
+    .read_ctrl_reg(krc_aes_ctrl_tb),
+    .read_metrics(krc_aes_metrics_tb),
+    .kv_read(),
+    .kv_resp(krc_aes_resp_tb),
+    .write_en(),
+    .write_offset(),
+    .write_data(),
+    .error_code(krc_aes_err_tb),
+    .kv_ready(krc_aes_ready_tb),
+    .read_done(krc_aes_done_tb),
+    .check_key_size(krc_aes_chk_sz_tb),
+    .expected_key_size(kv_defines_pkg::KV_ENTRY_SIZE_W'(7))
+  );
+
   hmac_ctrl #(
              .AHB_DATA_WIDTH(AHB_DATA_WIDTH),
              .AHB_ADDR_WIDTH(AHB_ADDR_WIDTH)
@@ -1767,6 +1842,89 @@ module hmac_ctrl_tb
     end
   endtask // hmac_csr_tests
 
+
+  task hmac_kv_rd_err_hold_test;
+    begin
+      $display("\n\n*** TC%01d - kv_read_client error_code hold and AES beat-0 error test started.", tc_ctr);
+
+      // 1. Completion-time length-check client (LEN_CHECK_AT_KEY_USE=0):
+      //    (a) Rule-denied read (ocp_lock_in_progress=1 on OCP_LOCK_KEY_RELEASE_KV_SLOT) triggers
+      //        KV_IDLE -> KV_DONE (read_done=1 -> length_mismatch=1 because stored_last_dword=0 < 11).
+      //        KV_READ_FAIL must NOT be overwritten by KV_RD_LEN_MISMATCH.
+      krc_zeroize_tb = 1'b1; #(CLK_PERIOD); krc_zeroize_tb = 1'b0; #(CLK_PERIOD);
+      krc_std_resp_tb = '0;
+      krc_std_metrics_tb = '0;
+      krc_std_metrics_tb.ocp_lock_in_progress = 1'b1;
+      krc_std_metrics_tb.kv_read_dest = kv_defines_pkg::KV_NUM_READ'(1 << kv_defines_pkg::KV_DEST_IDX_ECC_PKEY);
+      krc_std_metrics_tb.kv_key_entry = kv_defines_pkg::OCP_LOCK_KEY_RELEASE_KV_SLOT;
+      @(negedge clk_tb);
+      krc_std_ctrl_tb.read_entry = kv_defines_pkg::OCP_LOCK_KEY_RELEASE_KV_SLOT;
+      krc_std_ctrl_tb.read_en = 1'b1;
+      @(negedge clk_tb);
+      krc_std_ctrl_tb.read_en = 1'b0;
+      repeat (4) @(negedge clk_tb);
+      if (krc_std_err_tb !== kv_defines_pkg::KV_READ_FAIL) begin
+        $display("TC%01d: ERROR - denied read clobbered by length_mismatch: got 0x%0h", tc_ctr, krc_std_err_tb);
+        error_ctr = error_ctr + 1;
+      end
+
+      //    (b) Allowed read that aborts on beat 0 with kv_resp.error=1 and entry_last_dword=0 (< 11):
+      //        KV_RW -> KV_DONE pulses read_done=1 (length_mismatch=1); KV_READ_FAIL must hold.
+      krc_zeroize_tb = 1'b1; @(negedge clk_tb); krc_zeroize_tb = 1'b0; @(negedge clk_tb);
+      krc_std_metrics_tb.ocp_lock_in_progress = 1'b0;
+      krc_std_metrics_tb.kv_key_entry = 5'd4;
+      krc_std_resp_tb.error = 1'b1;
+      krc_std_resp_tb.last  = 1'b1;
+      krc_std_resp_tb.entry_last_dword = '0;
+      krc_std_ctrl_tb.read_entry = 5'd4;
+      krc_std_ctrl_tb.read_en = 1'b1;
+      @(negedge clk_tb);
+      krc_std_ctrl_tb.read_en = 1'b0;
+      repeat (5) @(negedge clk_tb);
+      if (krc_std_err_tb !== kv_defines_pkg::KV_READ_FAIL) begin
+        $display("TC%01d: ERROR - beat-0 kv_resp.error clobbered by length_mismatch: got 0x%0h", tc_ctr, krc_std_err_tb);
+        error_ctr = error_ctr + 1;
+      end
+
+      // 2. AES client (AES=1, read_en cleared via hwclr = ~kv_ready so validated_read_en stays high
+      //    into beat 0 of KV_RW):
+      //    (a) Beat-0 kv_resp.error=1 with entry_last_dword=7 must latch KV_READ_FAIL (not KV_SUCCESS!).
+      krc_zeroize_tb = 1'b1; @(negedge clk_tb); krc_zeroize_tb = 1'b0; @(negedge clk_tb);
+      krc_aes_metrics_tb = '0;
+      krc_aes_metrics_tb.kv_read_dest = kv_defines_pkg::KV_NUM_READ'(1 << kv_defines_pkg::KV_DEST_IDX_AES_KEY);
+      krc_aes_metrics_tb.kv_key_entry = 5'd2;
+      krc_aes_resp_tb = '0;
+      krc_aes_resp_tb.error = 1'b1;
+      krc_aes_resp_tb.last  = 1'b1;
+      krc_aes_resp_tb.entry_last_dword = kv_defines_pkg::KV_ENTRY_SIZE_W'(7);
+      krc_aes_ctrl_tb.read_entry = 5'd2;
+      krc_aes_ctrl_tb.read_en <= 1'b1;
+      repeat (6) @(negedge clk_tb);
+      if (krc_aes_err_tb !== kv_defines_pkg::KV_READ_FAIL) begin
+        $display("TC%01d: ERROR - AES beat-0 kv_resp.error masked: got 0x%0h", tc_ctr, krc_aes_err_tb);
+        error_ctr = error_ctr + 1;
+      end
+
+      //    (b) Without zeroize, a subsequent valid 8-dword AES KV read must reinitialize error_code
+      //        on (AES && validated_read_en && kv_fsm_ready) and finish with KV_SUCCESS.
+      krc_aes_resp_tb.error = 1'b0;
+      krc_aes_resp_tb.last  = 1'b0;
+      krc_aes_resp_tb.entry_last_dword = kv_defines_pkg::KV_ENTRY_SIZE_W'(7);
+      krc_aes_ctrl_tb.read_entry = 5'd3;
+      krc_aes_ctrl_tb.read_en <= 1'b1;
+      repeat (12) @(negedge clk_tb);
+      if (krc_aes_err_tb !== kv_defines_pkg::KV_SUCCESS) begin
+        $display("TC%01d: ERROR - AES valid read did not recover error_code: got 0x%0h", tc_ctr, krc_aes_err_tb);
+        error_ctr = error_ctr + 1;
+      end else begin
+        $display("TC%01d: OK (completion-time KV_READ_FAIL hold + AES beat-0 error + AES recovery verified).", tc_ctr);
+      end
+
+      krc_zeroize_tb = 1'b1; @(negedge clk_tb); krc_zeroize_tb = 1'b0; @(negedge clk_tb);
+      tc_ctr = tc_ctr + 1;
+    end
+  endtask
+
   //----------------------------------------------------------------
   // The main test functionality.
   //----------------------------------------------------------------
@@ -1784,6 +1942,7 @@ module hmac_ctrl_tb
       hmac_csr_tests();
 
       hmac_kv_wr_ctrl_tests();
+      hmac_kv_rd_err_hold_test();
 
       display_test_result();
 
